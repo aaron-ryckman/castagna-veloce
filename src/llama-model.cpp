@@ -383,6 +383,40 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
 
+    // LoRA ("<W>.lora_a/b", build_lora_mm/_id): W x + s*B (A x) with A [K, r] and B [r, N] (experts: a third dim), split so
+    // that B (A x) comes out like W x. W split by rows (axis 1): B takes W's split, A mirrored. W split along K (axis 0): A
+    // takes W's split, B mirrored, so B (A x) is a partial sum like W x and the meta backend reduces both with one AllReduce.
+    // W mirrored: both mirrored. Anything else is UNKNOWN, which llama_adapter_lora_init rejects at load time.
+    if (tensor_name.size() > 7 && (tensor_name.compare(tensor_name.size() - 7, 7, ".lora_a") == 0 ||
+                                   tensor_name.compare(tensor_name.size() - 7, 7, ".lora_b") == 0)) {
+        const bool is_a = tensor_name.back() == 'a';
+        ggml_backend_meta_split_state ret;
+        memset(&ret, 0, sizeof(ret));
+        ret.axis       = GGML_BACKEND_SPLIT_AXIS_UNKNOWN;
+        ret.nr[0]      = 1;
+        ret.n_segments = 1;
+        const ggml_tensor * w = ud->model->get_tensor(tensor_name.substr(0, tensor_name.size() - 7).c_str());
+        if (w == nullptr) {
+            return ret;
+        }
+        const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(w, userdata);
+        if (ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || ss.axis == (is_a ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_0)) {
+            ret.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+        } else if (is_a && ss.axis == GGML_BACKEND_SPLIT_AXIS_0 && tensor->ne[0] == w->ne[0]) {
+            // W's slices along K, which must hold whole blocks of A
+            bool aligned = true;
+            for (size_t k = 0; k < ss.n_segments*ud->n_devices; k++) {
+                aligned = aligned && ss.ne[k] % ggml_blck_size(tensor->type) == 0;
+            }
+            if (aligned) {
+                ret = ss;
+            }
+        } else if (!is_a && ss.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->ne[1] == w->ne[1]) {
+            ret = ss;
+        }
+        return ret;
+    }
+
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
     static const std::regex pattern_qkv_weight      ("blk\\.\\d*\\.attn_qkv.weight");

@@ -370,6 +370,19 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             }
         }
 
+        // split mode tensor: A and B are split to match the base tensor (llama_meta_device_get_split_state)
+        bool is_meta = false;
+        for (const llama_device & dev : model.devices) {
+            is_meta = is_meta || (dev.is_meta && dev.dev == ggml_backend_buft_get_device(buft));
+        }
+        for (const ggml_tensor * t : { w.a, w.b }) {
+            if (is_meta && llama_meta_device_get_split_state(t, &model.get_split_state_ud).axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+                const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(model_tensor, &model.get_split_state_ud);
+                throw std::runtime_error(format("LoRA tensor '%s' (%s) cannot be split to match '%s' (split axis %s) with split mode tensor",
+                    t->name, ggml_type_name(t->type), model_tensor->name, ggml_backend_meta_split_axis_name(ss.axis)));
+            }
+        }
+
         // save tensor to adapter
         ggml_tensor * tensor_a = ggml_dup_tensor(dev_ctx, w.a);
         ggml_tensor * tensor_b = ggml_dup_tensor(dev_ctx, w.b);

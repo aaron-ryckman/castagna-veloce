@@ -9462,6 +9462,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         stack.push_back(sn);
                     }
                 }
+                // no LoRA in the chain: its terms (A x, B (A x), SCALE, ADD per adapted matmul, and the gate/up pair no
+                // longer fusing) write intermediates on the side stream that are not kept until the join
+                for (const ggml_tensor * t : side) {
+                    ok = ok && t->op != GGML_OP_SCALE && t->op != GGML_OP_ADD;
+                }
                 // nothing else before the join may read the chain, and the chain may not read routed-expert nodes
                 for (int j = r + 1; ok && j < i_g; ++j) {
                     const ggml_tensor * t = cgraph->nodes[j];

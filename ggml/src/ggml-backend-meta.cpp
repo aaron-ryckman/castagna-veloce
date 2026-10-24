@@ -2471,37 +2471,67 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     }
                 };
 
-                skip_unrelated();
-                if (id + 1 >= cgraph->n_nodes) {
-                    return idr;
-                }
-                {
-                    ggml_tensor * next = cgraph->nodes[id+1];
-                    if (next->op == GGML_OP_ADD_ID && next->src[0] == node &&
-                            ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL &&
-                            ggml_backend_meta_get_split_state(next->src[2], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-                        node = next;
-                        id++;
-                        idr = id;
-                        n_used = ggml_node_get_use_count(cgraph, id);
+                // LoRA term on a row-parallel weight (build_lora_mm/_id): t1 = A x with A split like the weight is a partial
+                // sum like node; t2 = B t1 (B mirrored), t3 = SCALE(t2) and ADD(node, t3) are linear in it, so one AllReduce
+                // after the ADD covers W x + s*B (A x). A float B's matmul may round t1 to B's type (F16/BF16): per device
+                // that costs about as much as rounding the sum. Not for a quantized B, which quantizes t1 in blocks (far
+                // coarser): t1 then gets its own AllReduce. Returns the index of the ADD, or -1.
+                auto get_i_lora = [&]() -> int {
+                    if (n_used != 1 || id + 4 >= cgraph->n_nodes) {
+                        return -1;
                     }
-                }
-                // Chain of MULs with MIRRORED src[1]
+                    ggml_tensor * t1  = cgraph->nodes[id+1];
+                    ggml_tensor * t2  = cgraph->nodes[id+2];
+                    ggml_tensor * t3  = cgraph->nodes[id+3];
+                    ggml_tensor * add = cgraph->nodes[id+4];
+                    if ((t1->op != GGML_OP_MUL_MAT && t1->op != GGML_OP_MUL_MAT_ID) ||
+                            ggml_backend_meta_get_split_state(t1, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL ||
+                            t2->op != t1->op || t2->src[1] != t1 || ggml_is_quantized(t2->src[0]->type) ||
+                            !ggml_backend_buffer_is_meta(t2->src[0]->buffer) ||
+                            ggml_backend_meta_get_split_state(t2->src[0], false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
+                            t3->op != GGML_OP_SCALE || t3->src[0] != t2 || ggml_get_op_params_f32(t3, 1) != 0.0f ||
+                            add->op != GGML_OP_ADD || add->src[0] != node || add->src[1] != t3 || !ggml_are_same_shape(node, t3)) {
+                        return -1;
+                    }
+                    for (int k = id + 1; k < id + 4; k++) {
+                        if (ggml_node_get_use_count(cgraph, k) != 1) {
+                            return -1;
+                        }
+                    }
+                    // the delayed range is skipped on the devices that skip node i (zero-sized slices): t1 must be skipped
+                    // on the same devices
+                    for (size_t j = 0; j < n_backends; j++) {
+                        auto & bcj = backend_ctx->backend_configs[j];
+                        if ((bcj.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != (bcj.nodes[id+1]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                            return -1;
+                        }
+                    }
+                    return id + 4;
+                };
+
+                // Linear ops on the partial sum, in any order: ADD_ID of a PARTIAL bias, MULs with MIRRORED src[1], LoRA terms
                 while (true) {
                     skip_unrelated();
                     if (id + 1 >= cgraph->n_nodes) {
                         return idr;
                     }
                     ggml_tensor * next = cgraph->nodes[id+1];
-                    if (next->op == GGML_OP_MUL && next->src[0] == node &&
-                            ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-                        node = next;
+                    if ((next->op == GGML_OP_ADD_ID && next->src[0] == node &&
+                            ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL &&
+                            ggml_backend_meta_get_split_state(next->src[2], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) ||
+                        (next->op == GGML_OP_MUL && next->src[0] == node &&
+                            ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED)) {
                         id++;
-                        idr = id;
-                        n_used = ggml_node_get_use_count(cgraph, id);
                     } else {
-                        break;
+                        const int i_lora = get_i_lora();
+                        if (i_lora < 0) {
+                            break;
+                        }
+                        id = i_lora;
                     }
+                    node = cgraph->nodes[id];
+                    idr = id;
+                    n_used = ggml_node_get_use_count(cgraph, id);
                 }
 
                 if (n_used != node->ne[1] || id + 2*n_used-1 >= cgraph->n_nodes) {
