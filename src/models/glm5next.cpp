@@ -315,8 +315,9 @@ ggml_tensor * llama_model_glm5next::graph::build_kda_layer(
     ggml_tensor * gated  = ggml_mul(ctx0, normed, ggml_sigmoid(ctx0, gate));
     cb(gated, "kda_normed", il);
 
-    cur = ggml_mul_mat(ctx0, layer.wo, ggml_is_contiguous(gated) ? ggml_reshape_2d(ctx0, gated, d_inner, n_tokens)
-                                                                 : ggml_cont_2d(ctx0, gated, d_inner, n_tokens));
+    // build_lora_mm: a LoRA on a KDA layer's attn_output applies (a plain ggml_mul_mat dropped it silently)
+    cur = build_lora_mm(layer.wo, ggml_is_contiguous(gated) ? ggml_reshape_2d(ctx0, gated, d_inner, n_tokens)
+                                                            : ggml_cont_2d(ctx0, gated, d_inner, n_tokens));
     cb(cur, "kda_out", il);
 
     return cur;
