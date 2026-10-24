@@ -176,6 +176,12 @@ private:
 
     std::vector<uint32_t> rs_idx;
 
+    // token positions per compressed row in kv_csa/kv_lid and in kv_hca. V4 fills them at its fixed CSA/HCA ratios;
+    // V4.1 fills kv_csa and kv_lid at its finest ratio, so sizing state saves and removals by the V4 constants would
+    // drop rows that are still in use
+    uint32_t ratio_rows_csa = 0;
+    uint32_t ratio_rows_hca = 0;
+
     std::unique_ptr<llama_kv_cache_iswa> kv_raw;
     std::unique_ptr<llama_kv_cache>      kv_csa;
     std::unique_ptr<llama_kv_cache>      kv_hca;
