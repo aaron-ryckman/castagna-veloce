@@ -310,6 +310,11 @@ static __global__ void ggml_cuda_ar_add_kernel(
 // Inbox and flags are uncached device memory: incoming peer writes bypass the receiver's L2, so cached polling reads
 // would never see the flag. Monotonic tokens compared with >= (grid sizes may differ between calls; a flag may hold an
 // older token); the inbox halves alternate with the token parity as on the wide path.
+// Pull variant (GGML_CUDA_AR_P2P_PULL=1, large tensors only): the same kernel with the two inboxes swapped. Each GPU
+// writes its contribution into its own inbox (local), sets the peer's flag as before and, once its own flag is set,
+// reads the peer's inbox over the link. Same values and the same sum (bit-identical results), but the link carries
+// reads instead of writes. For root complexes that are slow at peer-to-peer writes: 4 MI50 on the x4/x4/x4/x4 gen3
+// slots of a B550, 1.6 MB per direction 0.75 -> 0.62 ms, 1.42 -> 0.73 ms while the other pair exchanges as well.
 template <typename T_dst, typename T_wire>
 static __global__ void ggml_cuda_ar_p2p_kernel(
         T_dst        *              data,
@@ -1083,12 +1088,17 @@ bool ggml_cuda_ar_allreduce(
         // P2P push path for every size, on the compute stream
         static const uint64_t p2p_small = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_SMALL_BLOCKS", 16);
         static const uint64_t p2p_large = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LARGE_BLOCKS", 64);
+        static const bool     p2p_pull  = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_PULL", 0) != 0;
+        static const uint64_t p2p_pull_blocks = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_PULL_BLOCKS", 16);
         const size_t half_bytes      = p->p2p_bytes / 2;
         const size_t max_piece_elems = half_bytes / type_size;
         const size_t input_type_size = ggml_type_size(input_type);
         for (int64_t start = 0; start < ne; start += (int64_t) max_piece_elems) {
             const size_t piece = std::min<size_t>(max_piece_elems, (size_t) (ne - start));
-            const int blocks = (int) std::min<uint64_t>(GGML_CUDA_AR_WIDE_MAX_BLOCKS, piece*type_size <= 128*1024 ? p2p_small : p2p_large);
+            const bool large = piece*type_size > 128*1024;
+            const bool pull  = p2p_pull && large; // small tensors are latency bound: one crossing with the push
+            const int blocks = (int) std::max<uint64_t>(1, std::min<uint64_t>(GGML_CUDA_AR_WIDE_MAX_BLOCKS,
+                pull ? p2p_pull_blocks : large ? p2p_large : p2p_small));
             const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
             const size_t half_off = (size_t) (token & 1) * half_bytes;
             for (int i = 0; i < n; ++i) {
@@ -1103,8 +1113,8 @@ bool ggml_cuda_ar_allreduce(
 #define LAUNCH_AR_P2P(T_dst, T_wire) \
                 ggml_cuda_ar_p2p_kernel<T_dst, T_wire><<<blocks, 256, 0, stream>>>( \
                     reinterpret_cast<T_dst *>(data), \
-                    reinterpret_cast<T_wire *>(p->p2p_inbox[peer] + half_off), \
-                    reinterpret_cast<const T_wire *>(p->p2p_inbox[i] + half_off), \
+                    reinterpret_cast<T_wire *>(p->p2p_inbox[pull ? i : peer] + half_off), \
+                    reinterpret_cast<const T_wire *>(p->p2p_inbox[pull ? peer : i] + half_off), \
                     (int) piece, p->p2p_flag[peer], p->p2p_flag[i], token)
                 if (use_bf16) {
                     LAUNCH_AR_P2P(float, nv_bfloat16);
