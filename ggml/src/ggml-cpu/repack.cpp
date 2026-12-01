@@ -17,6 +17,7 @@
 #include <cstdio>  // for GGML_ASSERT
 
 #include "repack.h"
+#include "ergo-sparse-mxfp4.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
@@ -4920,6 +4921,30 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
     }
 };
 
+template <int R_TILE> class tensor_traits_mxfp4_col_sparse : public tensor_traits_base {
+    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        if (op->op == GGML_OP_MUL_MAT_ID) {
+            size = mxfp4_col_sparse_work_size(op);
+            return true;
+        }
+        return false;
+    }
+
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        if (op->op == GGML_OP_MUL_MAT_ID) {
+            mxfp4_col_sparse_forward_mul_mat_id(params, op, R_TILE);
+            return true;
+        }
+        return false;
+    }
+
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_LOG_INFO("%s: repacking %s with mxfp4_col_sparse<%d> (ReLU^2 zero-skipping)\n",
+                      __func__, t->name, R_TILE);
+        return mxfp4_col_sparse_repack(t, data, data_size, R_TILE);
+    }
+};
+
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
@@ -4954,6 +4979,9 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     // instance for MXFP4
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 4, 4, GGML_TYPE_Q8_0> mxfp4_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 8, 8, GGML_TYPE_Q8_0> mxfp4_8x8_q8_0;
+    static const ggml::cpu::repack::tensor_traits_mxfp4_col_sparse<64>  mxfp4_col64_sparse;
+    static const ggml::cpu::repack::tensor_traits_mxfp4_col_sparse<128> mxfp4_col128_sparse;
+    static const ggml::cpu::repack::tensor_traits_mxfp4_col_sparse<256> mxfp4_col256_sparse;
 
     // instance for Q8_0
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 4, 4, GGML_TYPE_Q8_0> q8_0_4x4_q8_0;
@@ -5092,6 +5120,18 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             #endif
         }
     } else if (cur->type == GGML_TYPE_MXFP4) {
+        int r_tile = 0;
+        if (ggml::cpu::repack::mxfp4_col_sparse_should_use(cur, &r_tile)) {
+            if (r_tile == 256) {
+                return &mxfp4_col256_sparse;
+            }
+            if (r_tile == 128) {
+                return &mxfp4_col128_sparse;
+            }
+            if (r_tile == 64) {
+                return &mxfp4_col64_sparse;
+            }
+        }
         if (ggml_cpu_has_avx2()) {
             if (cur->ne[1] % 8 == 0) {
                 return &mxfp4_8x8_q8_0;

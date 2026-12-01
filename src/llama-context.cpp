@@ -16,14 +16,228 @@
 #include <cinttypes>
 #include <cmath>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
 //
 // llama_context
 //
+
+namespace {
+
+struct llama_expert_profiler {
+    std::mutex  mu;
+    std::string path;
+    std::string arch;
+    int         n_layer       = 0;
+    int         n_expert      = 0;
+    int         n_expert_used = 0;
+
+    std::vector<uint64_t>             tokens;
+    std::vector<std::vector<uint64_t>> counts;
+    std::vector<std::vector<double>>   weight_sum;
+    std::vector<std::vector<int32_t>>  last_topk;
+    std::vector<std::vector<float>>    pending_weights;
+
+    uint64_t last_flush_tokens = 0;
+    uint64_t flush_every       = 256;
+
+    void init(const std::string & out_path, const llama_model & model) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!path.empty() && path == out_path &&
+            n_layer == (int) model.hparams.n_layer() &&
+            n_expert == (int) model.hparams.n_expert) {
+            return;
+        }
+        path          = out_path;
+        arch          = model.arch_name();
+        n_layer       = (int) model.hparams.n_layer();
+        n_expert      = (int) model.hparams.n_expert;
+        n_expert_used = (int) model.hparams.n_expert_used_max();
+        tokens.assign((size_t) n_layer, 0);
+        counts.assign((size_t) n_layer, std::vector<uint64_t>((size_t) n_expert, 0));
+        weight_sum.assign((size_t) n_layer, std::vector<double>((size_t) n_expert, 0.0));
+        last_topk.assign((size_t) n_layer, {});
+        pending_weights.assign((size_t) n_layer, {});
+        last_flush_tokens = 0;
+        if (const char * ev = std::getenv("LLAMA_EXPERT_PROFILE_FLUSH")) {
+            int v = std::atoi(ev);
+            if (v > 0) {
+                flush_every = (uint64_t) v;
+            }
+        }
+        LLAMA_LOG_INFO("llama_expert_profiler: enabled -> %s (arch=%s, n_layer=%d, n_expert=%d, topk=%d)\n",
+                       path.c_str(), arch.c_str(), n_layer, n_expert, n_expert_used);
+    }
+
+    void commit_pending_locked(int il) {
+        auto & pw = pending_weights[(size_t) il];
+        auto & tk = last_topk[(size_t) il];
+        if (!pw.empty() && pw.size() == tk.size()) {
+            auto & ws = weight_sum[(size_t) il];
+            for (size_t i = 0; i < tk.size(); ++i) {
+                const int32_t e = tk[i];
+                if (e >= 0 && e < n_expert) {
+                    ws[(size_t) e] += (double) pw[i];
+                }
+            }
+        }
+        pw.clear();
+    }
+
+    void flush_locked() {
+        if (path.empty() || n_layer <= 0 || n_expert <= 0) {
+            return;
+        }
+        for (int il = 0; il < n_layer; ++il) {
+            commit_pending_locked(il);
+        }
+        const std::string tmp_path = path + ".tmp";
+        FILE * fp = std::fopen(tmp_path.c_str(), "wb");
+        if (!fp) {
+            LLAMA_LOG_WARN("llama_expert_profiler: failed to open %s for writing\n", tmp_path.c_str());
+            return;
+        }
+        std::fprintf(fp, "{\n  \"arch\": \"%s\",\n  \"n_layer\": %d,\n  \"n_expert\": %d,\n  \"n_expert_used\": %d,\n  \"layers\": {\n",
+                     arch.c_str(), n_layer, n_expert, n_expert_used);
+        bool first_layer = true;
+        for (int il = 0; il < n_layer; ++il) {
+            if (tokens[(size_t) il] == 0) {
+                continue;
+            }
+            if (!first_layer) {
+                std::fprintf(fp, ",\n");
+            }
+            first_layer = false;
+            std::fprintf(fp, "    \"%d\": {\n      \"tokens\": %" PRIu64 ",\n      \"counts\": [", il, tokens[(size_t) il]);
+            const auto & cnt = counts[(size_t) il];
+            for (int e = 0; e < n_expert; ++e) {
+                std::fprintf(fp, "%s%" PRIu64, e ? "," : "", cnt[(size_t) e]);
+            }
+            std::fprintf(fp, "],\n      \"weight_sum\": [");
+            const auto & ws = weight_sum[(size_t) il];
+            for (int e = 0; e < n_expert; ++e) {
+                std::fprintf(fp, "%s%.6g", e ? "," : "", ws[(size_t) e]);
+            }
+            std::fprintf(fp, "]\n    }");
+        }
+        std::fprintf(fp, "\n  }\n}\n");
+        std::fclose(fp);
+        std::rename(tmp_path.c_str(), path.c_str());
+    }
+
+    void flush() {
+        std::lock_guard<std::mutex> lock(mu);
+        flush_locked();
+    }
+
+    static bool parse_layer_suffix(const char * name, const char * prefix, int & il_out) {
+        const size_t plen = std::strlen(prefix);
+        if (std::strncmp(name, prefix, plen) != 0) {
+            return false;
+        }
+        const char * p = name + plen;
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        char * end = nullptr;
+        long v = std::strtol(p, &end, 10);
+        if (end == p || *end != '\0') {
+            return false;
+        }
+        il_out = (int) v;
+        return true;
+    }
+
+    static bool eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+        auto * self = static_cast<llama_expert_profiler *>(user_data);
+        if (!t || !t->name[0]) {
+            return false;
+        }
+        int il = -1;
+        bool is_topk = parse_layer_suffix(t->name, "ffn_moe_topk-", il);
+        bool is_w    = false;
+        if (!is_topk) {
+            is_w = parse_layer_suffix(t->name, "ffn_moe_weights_scaled-", il) ||
+                   parse_layer_suffix(t->name, "ffn_moe_weights_norm-", il)   ||
+                   parse_layer_suffix(t->name, "ffn_moe_weights-", il);
+        }
+        if (!is_topk && !is_w) {
+            return false;
+        }
+        if (il < 0 || il >= self->n_layer) {
+            return false;
+        }
+        if (ask) {
+            return true;
+        }
+
+        const size_t nbytes = ggml_nbytes(t);
+        if (nbytes == 0) {
+            return true;
+        }
+        std::vector<uint8_t> raw(nbytes);
+        ggml_backend_tensor_get(t, raw.data(), 0, nbytes);
+
+        std::lock_guard<std::mutex> lock(self->mu);
+        if (is_topk && t->type == GGML_TYPE_I32) {
+            self->commit_pending_locked(il);
+            const int64_t n_used = t->ne[0];
+            const int64_t n_tok  = t->ne[1];
+            auto & tk = self->last_topk[(size_t) il];
+            tk.resize((size_t) (n_used * n_tok));
+            auto & cnt = self->counts[(size_t) il];
+            for (int64_t i1 = 0; i1 < n_tok; ++i1) {
+                for (int64_t i0 = 0; i0 < n_used; ++i0) {
+                    const size_t off = (size_t) (i1 * t->nb[1] + i0 * t->nb[0]);
+                    const int32_t e  = *(const int32_t *) (raw.data() + off);
+                    tk[(size_t) (i1 * n_used + i0)] = e;
+                    if (e >= 0 && e < self->n_expert) {
+                        cnt[(size_t) e] += 1;
+                    }
+                }
+            }
+            self->tokens[(size_t) il] += (uint64_t) n_tok;
+            if (il == self->n_layer - 1 &&
+                self->tokens[(size_t) il] >= self->last_flush_tokens + self->flush_every) {
+                self->last_flush_tokens = self->tokens[(size_t) il];
+                self->flush_locked();
+            }
+        } else if (is_w && t->type == GGML_TYPE_F32) {
+            const int64_t nelem = ggml_nelements(t);
+            if ((size_t) nelem == self->last_topk[(size_t) il].size()) {
+                auto & pw = self->pending_weights[(size_t) il];
+                pw.resize((size_t) nelem);
+                size_t k = 0;
+                for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+                    for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                        for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+                            const size_t off = (size_t) (i2 * t->nb[2] + i1 * t->nb[1] + i0 * t->nb[0]);
+                            pw[k++] = *(const float *) (raw.data() + off);
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+static llama_expert_profiler & get_expert_profiler() {
+    static llama_expert_profiler instance;
+    return instance;
+}
+
+static void expert_profiler_atexit() {
+    get_expert_profiler().flush();
+}
+
+}  // namespace
 
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
@@ -146,6 +360,18 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+
+    if (cparams.cb_eval == nullptr && hparams.n_expert > 0 && !hparams.no_alloc) {
+        const char * prof_path = std::getenv("LLAMA_EXPERT_PROFILE");
+        if (prof_path != nullptr && prof_path[0] != '\0') {
+            auto & prof = get_expert_profiler();
+            prof.init(prof_path, model);
+            static bool atexit_reg = []() { std::atexit(expert_profiler_atexit); return true; }();
+            (void) atexit_reg;
+            cparams.cb_eval           = llama_expert_profiler::eval_cb;
+            cparams.cb_eval_user_data = &prof;
+        }
+    }
 
     cparams.ctx_other = nullptr;
 
@@ -606,6 +832,9 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+    if (cparams.cb_eval == llama_expert_profiler::eval_cb) {
+        get_expert_profiler().flush();
+    }
 }
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {

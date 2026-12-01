@@ -31,6 +31,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/ggml-cpu.cpp
         ggml-cpu/repack.cpp
         ggml-cpu/repack.h
+        ggml-cpu/ergo-sparse-mxfp4.cpp
+        ggml-cpu/ergo-sparse-mxfp4.h
         ggml-cpu/iqp.cpp
         ggml-cpu/iqp.h
         ggml-cpu/hbm.cpp
