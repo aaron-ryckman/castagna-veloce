@@ -164,6 +164,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_mamba2(params);
         case LLM_ARCH_MAPLE:
             return new llama_model_maple(params);
+        case LLM_ARCH_ERGO:
+            return new llama_model_ergo(params);
         case LLM_ARCH_JAMBA:
             return new llama_model_jamba(params);
         case LLM_ARCH_XVERSE:
@@ -3180,6 +3182,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_COMMAND_R:
         case LLM_ARCH_COHERE2:
         case LLM_ARCH_COHERE2MOE:
+        case LLM_ARCH_ERGO:
         case LLM_ARCH_OLMO:
         case LLM_ARCH_ARCTIC:
         case LLM_ARCH_DEEPSEEK:

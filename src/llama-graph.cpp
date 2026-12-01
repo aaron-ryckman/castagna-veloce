@@ -2039,7 +2039,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * up_exps_s,
          ggml_tensor * gate_exps_s,
          ggml_tensor * down_exps_s,
-         ggml_tensor * selected_experts_in) const {
+         ggml_tensor * selected_experts_in,
+         ggml_tensor * exp_out_norm) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2060,7 +2061,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         up_exps_s,
         gate_exps_s,
         down_exps_s,
-        selected_experts_in
+        selected_experts_in,
+        exp_out_norm
     );
 }
 
@@ -2088,7 +2090,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * up_exps_s,
          ggml_tensor * gate_exps_s,
          ggml_tensor * down_exps_s,
-         ggml_tensor * selected_experts_in) const {
+         ggml_tensor * selected_experts_in,
+         ggml_tensor * exp_out_norm) const {
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
@@ -2385,6 +2388,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
         cb(experts, "ffn_moe_down_biased", il);
+    }
+
+    if (exp_out_norm) {
+        // Per-expert output RMSNorm before top-k weighted sum (Ergo):
+        // experts:      [n_embd, n_expert_used, n_tokens]
+        // exp_out_norm: [n_embd, n_expert]
+        experts = ggml_rms_norm(ctx0, experts, hparams.f_norm_rms_eps);
+        const int64_t n_sel = selected_experts->ne[0] * selected_experts->ne[1];
+        ggml_tensor * flat_ids  = ggml_cont_1d(ctx0, selected_experts, n_sel);
+        ggml_tensor * exp_scale = ggml_get_rows(ctx0, exp_out_norm, flat_ids);
+        exp_scale = ggml_reshape_3d(ctx0, exp_scale, n_embd, selected_experts->ne[0], selected_experts->ne[1]);
+        experts = ggml_mul(ctx0, experts, exp_scale);
+        cb(experts, "ffn_moe_out_norm", il);
     }
 
     if (!weight_before_ffn) {
