@@ -104,22 +104,33 @@ class ErgoModel(TextModel):
         if weight_name not in self.model_tensors or scale_name not in self.model_tensors:
             raise KeyError(f"Missing MXFP4 routed expert tensors {weight_name} / {scale_name}")
 
-        weight = LazyTorchTensor.to_eager(self.model_tensors[weight_name]())
-        scale = LazyTorchTensor.to_eager(self.model_tensors[scale_name]())
-        n_experts = weight.shape[0]
-        data: np.ndarray | None = None
+        weight_lazy = self.model_tensors[weight_name]()
+        scale_lazy = self.model_tensors[scale_name]()
+        n_experts, out_dim, packed_cols = weight_lazy.shape
+        cols = packed_cols * 2
+        if cols % 32 != 0:
+            raise ValueError(f"MXFP4 source row for {weight_name} has {cols} values, expected multiple of 32")
+        n_blocks = cols // 32
+        out_shape = (n_experts, out_dim, n_blocks * 17)
 
-        for eid in range(n_experts):
-            packed = self.repack_mxfp4_blocks(weight[eid], scale[eid])
-            if data is None:
-                data = np.empty((n_experts, *packed.shape), dtype=packed.dtype)
-            data[eid] = packed
+        def _repack(w_t: Tensor, s_t: Tensor) -> np.ndarray:
+            w_e = LazyTorchTensor.to_eager(w_t)
+            s_e = LazyTorchTensor.to_eager(s_t)
+            out = np.empty(out_shape, dtype=np.uint8)
+            for eid in range(n_experts):
+                out[eid] = self.repack_mxfp4_blocks(w_e[eid], s_e[eid])
+            return out
 
-        assert data is not None
+        lazy_data = gguf.LazyNumpyTensor(
+            meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.uint8, out_shape),
+            args=(weight_lazy, scale_lazy),
+            func=_repack,
+        )
+
         new_name = self.format_tensor_name(tensor_key, bid)
-        shape = gguf.quant_shape_from_byte_shape(data.shape, gguf.GGMLQuantizationType.MXFP4)
-        logger.info(f"{new_name}: repacked routed experts to MXFP4, shape = {{{', '.join(str(n) for n in reversed(shape))}}}")
-        self.gguf_writer.add_tensor(new_name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+        shape = gguf.quant_shape_from_byte_shape(out_shape, gguf.GGMLQuantizationType.MXFP4)
+        logger.info(f"{new_name}: lazy-repack routed experts to MXFP4, shape = {{{', '.join(str(n) for n in reversed(shape))}}}")
+        self.gguf_writer.add_tensor(new_name, lazy_data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
 
         return [weight_name, scale_name]
 
