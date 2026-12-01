@@ -681,6 +681,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // V4: the HC head collapses the stream before the norm, so the head's input is the same on every device and
             // its rows split the same way (LLAMA_DSV4_OUTPUT_SPLIT=1)
             static const bool v4_split = [] { const char * e = getenv("LLAMA_DSV4_OUTPUT_SPLIT"); return e && atoi(e) != 0; }();
+            // Ergo + Ergo-dspark shares target output.weight into build_dspark_markov_head (ADD + ARGMAX over full vocab),
+            // which requires MIRRORED logits under -sm tensor. LLAMA_ERGO_OUTPUT_SPLIT=1 restores row-split for AR-only runs.
+            static const bool ergo_split = [] { const char * e = getenv("LLAMA_ERGO_OUTPUT_SPLIT"); return e && atoi(e) != 0; }();
+            if (ud->model->arch == LLM_ARCH_ERGO && !ergo_split) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
             if (is_dsv4 && !(v41_split && ud->model->arch == LLM_ARCH_DEEPSEEK41) && !(v4_split && ud->model->arch == LLM_ARCH_DEEPSEEK4)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }

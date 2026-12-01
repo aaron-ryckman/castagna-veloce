@@ -15,6 +15,9 @@
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#include <algorithm>
+#include <thread>
+#include <vector>
 
 #include "repack.h"
 #include "ergo-sparse-mxfp4.h"
@@ -4207,26 +4210,48 @@ static int repack_mxfp4_to_mxfp4_8_bl(struct ggml_tensor * t, int interleave_blo
     const block_mxfp4   * src = (const block_mxfp4   *)data;
           block_mxfp4x8 * dst = (      block_mxfp4x8 *)t->data;
 
-    block_mxfp4 dst_tmp[8];
+    const int64_t nrow = ggml_nrows(t);
+    const int64_t nrows_interleaved = 8;
+    const int64_t nblocks = t->ne[0] / QK_MXFP4;
 
-    int nrow = ggml_nrows(t);
-    int nrows_interleaved = 8;
-    int nblocks = t->ne[0] / QK_MXFP4;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_mxfp4));
+    GGML_ASSERT(data_size == (size_t) nrow * (size_t) nblocks * sizeof(block_mxfp4));
 
     if (t->ne[1] % nrows_interleaved != 0) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
-            for (int i = 0; i < nrows_interleaved; i++) {
-                dst_tmp[i] = src[x + i * nblocks];
+    const int64_t ngroups = nrow / nrows_interleaved;
+    auto run_range = [&](int64_t g0, int64_t g1) {
+        block_mxfp4 dst_tmp[8];
+        for (int64_t g = g0; g < g1; ++g) {
+            const block_mxfp4 * src_g = src + (size_t) g * (size_t) nrows_interleaved * (size_t) nblocks;
+            block_mxfp4x8     * dst_g = dst + (size_t) g * (size_t) nblocks;
+            for (int64_t x = 0; x < nblocks; ++x) {
+                for (int i = 0; i < nrows_interleaved; ++i) {
+                    dst_tmp[i] = src_g[x + i * nblocks];
+                }
+                dst_g[x] = make_block_mxfp4x8(dst_tmp, interleave_block);
             }
-            *dst++ = make_block_mxfp4x8(dst_tmp, interleave_block);
         }
-        src += nrows_interleaved * nblocks;
+    };
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int n_thr   = (ngroups >= 64 && data_size >= 64ULL * 1024 * 1024 && hw > 1)
+                            ? (int) std::min<unsigned>(8u, std::min<unsigned>(hw, (unsigned) ngroups))
+                            : 1;
+    if (n_thr <= 1) {
+        run_range(0, ngroups);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve((size_t) n_thr);
+        for (int i = 0; i < n_thr; ++i) {
+            const int64_t g0 = (ngroups * i) / n_thr;
+            const int64_t g1 = (ngroups * (i + 1)) / n_thr;
+            threads.emplace_back(run_range, g0, g1);
+        }
+        for (auto & th : threads) {
+            th.join();
+        }
     }
     return 0;
 
