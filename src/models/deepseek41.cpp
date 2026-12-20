@@ -27,11 +27,8 @@
 // The sparse attention also differs. V4 compresses KV on every layer at one of two fixed ratios;
 // V4.1 compresses on a few source layers and the layers after each source read the same rows, and
 // it derives index keys from that shared latent rather than from a second compressor. See
-// build_attention_v41().
-//
-// Not implemented: the two level candidate mask. Measured against the reference, it selects every
-// block until the compressed length passes candidate_topk_blocks * candidate_block_size, so it
-// changes nothing below that and the context is capped there instead.
+// build_attention_v41(). At long contexts one index source selects candidate blocks for the
+// later index sources to rank within.
 
 // mean over the hyper-connection copies; deepseek4.cpp keeps its own copy of this
 static ggml_tensor * dsv41_hc_mean(ggml_context * ctx, ggml_tensor * x) {
@@ -55,6 +52,12 @@ int llama_model_deepseek41::engram_index(int il) const {
 
 void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
     llama_model_deepseek4::load_arch_hparams(ml);
+
+    if (!ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, hparams.dsv41_cand_src,         false) ||
+        !ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.dsv41_cand_topk_blocks, false) ||
+        !ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.dsv41_cand_block_size,  false)) {
+        hparams.dsv41_cand_src = -1;
+    }
 
     ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, engram_n_layer);
     if (engram_n_layer == 0 || engram_n_layer > LLAMA_MAX_LAYERS) {
@@ -244,6 +247,19 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         hparams.dsv41_kv_source[i]        = last_kv_source;
         hparams.dsv41_index_key_source[i] = last_key_owner;
         hparams.dsv41_topk_source[i]      = last_index_source;
+    }
+
+    const int32_t cand_src = hparams.dsv41_cand_src;
+    if (cand_src != -1) {
+        if (cand_src < 0 || cand_src >= n_layer || !hparams.dsv41_is_index_source(cand_src) ||
+                hparams.dsv41_cand_topk_blocks == 0 || hparams.dsv41_cand_block_size == 0) {
+            throw std::runtime_error("DeepSeek-V4.1 candidate selection needs an index source and positive block count and size");
+        }
+        for (int i = cand_src + 1; i < n_layer; ++i) {
+            if (hparams.dsv41_is_index_source(i) && hparams.dsv4_compress_ratios[i] != hparams.dsv4_compress_ratios[cand_src]) {
+                throw std::runtime_error("DeepSeek-V4.1 candidate consumers must share the source's compress ratio");
+            }
+        }
     }
 
     // a compressor with no gate only makes sense where there is nothing to pool
@@ -628,6 +644,46 @@ ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
         score = ggml_add(ctx0, score, mask);
     }
     cb(score, "idx_score", il);
+
+    if (inp_comp.cand_pin && il >= hparams.dsv41_cand_src) {
+        const int64_t bs    = inp_comp.cand_block_size;
+        const int64_t n_blk = (n_comp + bs - 1)/bs;
+        const int64_t pad   = n_blk*bs - n_comp;
+        ggml_tensor * rows = score;
+        if (pad) {
+            ggml_tensor * tail = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, pad, nt/n_stream, 1, n_stream);
+            rows = ggml_concat(ctx0, rows, ggml_fill(ctx0, tail, -INFINITY), 0);
+        }
+
+        if (il == hparams.dsv41_cand_src) {
+            // Rank blocks by their best visible row. Always keep the newest block, even if it is partial.
+            ggml_tensor * blocks = ggml_pool_1d(ctx0, rows, GGML_OP_POOL_MAX, bs, bs, 0);
+            blocks = ggml_reshape_3d(ctx0, blocks, 1, n_blk, nt);
+            ggml_tensor * pin = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, nt), 1e30f);
+            pin = ggml_set_rows(ctx0, ggml_fill(ctx0, blocks, 0.0f), pin, inp_comp.cand_pin);
+            blocks = ggml_add(ctx0, blocks, pin);
+            blocks = ggml_reshape_2d(ctx0, blocks, n_blk, nt);
+            cb(blocks, "cand_block_score", il);
+
+            // Build the shared mask here so the source scores can be freed after its own unrestricted top-k.
+            const int64_t k = hparams.dsv41_cand_topk_blocks;
+            ggml_tensor * selected = ggml_top_k(ctx0, blocks, k);
+            ggml_tensor * zeros = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, k, nt), 0.0f);
+            cand_mask = ggml_fill(ctx0, ggml_reshape_3d(ctx0, blocks, 1, n_blk, nt), -INFINITY);
+            cand_mask = ggml_set_rows(ctx0, cand_mask, zeros, selected);
+            cb(cand_mask, "cand_mask", il);
+            ggml_build_forward_expand(gf, cand_mask);
+        } else {
+            // Broadcast one bias over the rows of each block, preserving the per-query causal mask.
+            GGML_ASSERT(cand_mask && cand_mask->ne[1] == n_blk);
+            rows = ggml_add(ctx0, ggml_reshape_3d(ctx0, rows, bs, n_blk, nt), cand_mask);
+            score = ggml_reshape_4d(ctx0, rows, n_blk*bs, nt/n_stream, 1, n_stream);
+            if (pad) {
+                score = ggml_cont(ctx0, ggml_view_4d(ctx0, score, n_comp, nt/n_stream, 1, n_stream,
+                        score->nb[1], score->nb[2], score->nb[3], 0));
+            }
+        }
+    }
 
     const uint32_t n_top_k = score->ne[0] < hparams.indexer_top_k ? score->ne[0] : hparams.indexer_top_k;
 

@@ -619,8 +619,16 @@ public:
         ggml_tensor * state_write_pos  = nullptr; // I32 [n_state_write]
 
         ggml_tensor * kq_mask    = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
-
         ggml_tensor * k_rot      = nullptr;
+
+        // V4.1: newest visible block per query
+        ggml_tensor * cand_pin = nullptr; // I32 [1, n_tokens]
+        uint32_t cand_block_size = 0;
+        uint64_t cand_limit = 0;
+
+        bool needs_cand_mask(int64_t n_visible) const {
+            return cand_block_size != 0 && (uint64_t) n_visible > cand_limit;
+        }
     };
 
     llm_graph_input_dsv4(

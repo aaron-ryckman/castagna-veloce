@@ -342,6 +342,7 @@ public:
 
         // Number of completed compressed rows visible for each query token.
         std::vector<int32_t> n_visible;
+        int64_t n_visible_max = 0;
 
         // Number of streams used by the attention graph for this ubatch.
         int64_t n_stream = 1;

@@ -687,9 +687,8 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
                 overlap_cur_reads.begin(), overlap_cur_reads.end());
     }
 
-    // Keep the mask (and with it the compressed-attention branch) present even
-    // before the first block is visible, so the graph topology never changes.
-    // Padded slots are masked out; comp cache buffers are zero-initialized.
+    // Keep the compressed branch even before the first block is visible. Candidate selection ignores padding.
+    plan.n_visible_max = plan.n_kv;
     plan.n_kv = std::max<int64_t>(GGML_PAD(plan.n_kv, 256u), 256);
 
     std::sort(persist_rows.begin(), persist_rows.end(),
@@ -903,6 +902,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_reserve_comp_plan(
     plan.n_visible.resize(ubatch.n_tokens);
     plan.n_stream = dsv4_comp_graph_n_stream(ubatch, n_stream);
     plan.n_kv = kv_size;
+    plan.n_visible_max = kv_size;
 
     if (ubatch.n_tokens == 0) {
         return plan;

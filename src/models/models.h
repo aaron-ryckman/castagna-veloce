@@ -1487,6 +1487,9 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
         // the top-k ranking each index source published, for the reuse layers after it
         mutable std::array<ggml_tensor *, LLAMA_MAX_LAYERS> top_k_of_layer = {};
+
+        // One block mask per query, shared by the index sources after the candidate source.
+        mutable ggml_tensor * cand_mask = nullptr;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

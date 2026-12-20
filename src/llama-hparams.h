@@ -324,6 +324,9 @@ struct llama_hparams {
     std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_kv_source;
     std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_index_key_source;
     std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_topk_source;
+    int32_t  dsv41_cand_src         = -1; // -1 disables candidate selection
+    uint32_t dsv41_cand_topk_blocks = 0;
+    uint32_t dsv41_cand_block_size  = 0;
 
     bool dsv41_is_kv_source   (uint32_t il) const { return dsv41_kv_source[il]        == (int32_t) il; }
     bool dsv41_owns_index_k   (uint32_t il) const { return dsv41_index_key_source[il] == (int32_t) il; }

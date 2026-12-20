@@ -905,6 +905,14 @@ static void dsv4_set_comp_inputs(
     dsv4_set_i32(inp.state_write_pos, plan.state_write_pos);
     dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
 
+    if (inp.cand_pin && inp.cand_pin->buffer) {
+        std::vector<int32_t> pin(n_tokens);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            pin[i] = std::max(0, plan.n_visible[i] - 1)/inp.cand_block_size;
+        }
+        ggml_backend_tensor_set(inp.cand_pin, pin.data(), 0, pin.size()*sizeof(int32_t));
+    }
+
     if (debug || dsv4_compress_debug()) {
         LLAMA_LOG_INFO("%s: %s n_tokens=%u, n_stream=%d, state_persist_dst=%s, state_write_pos=%s\n",
                 __func__, name, n_tokens, (int) n_stream,
@@ -952,6 +960,8 @@ static bool dsv4_can_reuse_comp_input(
     res &= dsv4_can_reuse_tensor_1d(inp.state_write_idxs, plan.state_write_idxs.size());
     res &= dsv4_can_reuse_tensor_1d(inp.state_write_pos, plan.state_write_pos.size());
     res &= dsv4_can_reuse_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    // The visible length can cross the limit without changing the padded mask width.
+    res &= (inp.cand_pin != nullptr) == inp.needs_cand_mask(plan.n_visible_max);
 
     // LLAMA_DSV4_REUSE_DEBUG=1: which plan size kept the graph from being reused
     static const bool dbg = [] { const char * e = getenv("LLAMA_DSV4_REUSE_DEBUG"); return e && atoi(e) != 0; }();
@@ -1012,6 +1022,12 @@ static void dsv4_build_comp_inputs(
         inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") != 0 && cparams.flash_attn) || (strcmp(name, "lid") == 0 && cparams.fused_lid) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
         ggml_set_input(inp.kq_mask);
         ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
+
+        if (inp.needs_cand_mask(plan.n_visible_max)) {
+            inp.cand_pin = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, n_tokens);
+            ggml_set_input(inp.cand_pin);
+            ggml_set_name(inp.cand_pin, "cand_pin");
+        }
     }
 }
 
@@ -3564,6 +3580,13 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     inp_raw->self_k_rot = raw_ctx->build_input_k_rot(ctx0);
     auto inp = std::make_unique<llm_graph_input_dsv4>(cparams, std::move(inp_raw), mctx_cur);
     inp->ced_enc_only = mctx_cur->ced_enc_only();
+
+    if (hparams.dsv41_cand_src >= 0) {
+        const uint32_t ratio = hparams.dsv4_compress_ratios[hparams.dsv41_cand_src];
+        auto & comp = ratio == mctx_cur->get_csa_state()->get_ratio() ? inp->inp_csa : inp->inp_hca;
+        comp.cand_block_size = hparams.dsv41_cand_block_size;
+        comp.cand_limit = (uint64_t) comp.cand_block_size*hparams.dsv41_cand_topk_blocks;
+    }
 
     dsv4_build_comp_inputs(ctx0, inp->inp_csa, mctx_cur->get_csa_plan(ubatch), "csa", cparams, n_stream);
     dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_hca_plan(ubatch), "hca", cparams, n_stream);
