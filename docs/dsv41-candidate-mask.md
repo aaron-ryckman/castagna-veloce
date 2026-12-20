@@ -19,3 +19,10 @@ key=deepseek41.attention.indexer
 ```
 
 Check that the second run logs all three metadata overrides. Compare the two finite final PPL estimates on the same chunk. Scoring starts in the second half, above the threshold. CPU checks used synthetic weights. HIP execution, memory use, speed and long-context quality with the released weights remain unverified.
+
+## Known issue
+
+Candidate selection relies on a deterministic top-k. The default MI50 kernel (row radix) breaks ties by index, so
+every tensor-parallel rank picks the same blocks. With `GGML_CUDA_TOPK_ROW=0` the older fallback resolves ties at the
+cutoff by atomic arrival order, so ranks can pick different blocks and later layers can attend to different rows on
+different devices. Do not set `GGML_CUDA_TOPK_ROW=0` with this model, or give that fallback an index tie-break first.
